@@ -1204,6 +1204,14 @@ guide: boolean,
  */
 data: string | null, px_w: number, px_h: number, text: string | null, size: number | null, font_family: string | null, 
 /**
+ * Numeric type weight (100..900); absent is the face's regular default.
+ */
+weight: number | null,
+/**
+ * Width axis as a percentage (100 normal); absent is the face default.
+ */
+stretch: number | null,
+/**
  * `[r, g, b, a]` sRGB bytes.
  */
 fill: [number, number, number, number] | null, stroke: [number, number, number, number] | null, stroke_w: number | null, 

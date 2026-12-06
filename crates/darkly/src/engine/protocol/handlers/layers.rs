@@ -94,6 +94,12 @@ pub struct VectorObjectSpec {
     pub size: Option<f64>,
     #[serde(default)]
     pub font_family: Option<String>,
+    /// Numeric type weight (100..900); absent is the face's regular default.
+    #[serde(default)]
+    pub weight: Option<f64>,
+    /// Width axis as a percentage (100 normal); absent is the face default.
+    #[serde(default)]
+    pub stretch: Option<f64>,
     /// `[r, g, b, a]` sRGB bytes.
     #[serde(default)]
     pub fill: Option<[u8; 4]>,
@@ -231,6 +237,12 @@ fn spec_to_object_unplaced(spec: &VectorObjectSpec) -> Option<VectorObject> {
             let mut props = TextProps::new(spec.text.clone().unwrap_or_default());
             if let Some(f) = &spec.font_family {
                 props.font_family = f.clone();
+            }
+            if let Some(w) = spec.weight {
+                props.variations.insert("wght".into(), w.clamp(100.0, 900.0) as f32);
+            }
+            if let Some(w) = spec.stretch {
+                props.variations.insert("wdth".into(), w.clamp(50.0, 200.0) as f32);
             }
             props.size = spec.size.unwrap_or(16.0).max(1.0) as f32;
             return Some(VectorObject::text(
