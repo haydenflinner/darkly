@@ -120,8 +120,8 @@ console_log = "1"
 # data in separate object files out of the linked executables.
 
 # S9 spline fork: knot-interpolating `Spline`/`solve_spline` on kurbo types.
-# Pin the fork by git rather than a sibling path so this crate also resolves
-# outside the dsa checkout; dsa itself overrides the same crate with deps/kurbo.
+# Pin the public fork by git rather than a sibling path so this crate resolves
+# outside the dsa checkout; dsa's host patch names the same source and rev.
 [patch.crates-io]
 kurbo = { git = "https://github.com/haydenflinner/kurbo.git", rev = "d27aa9f9d28edb4902b81ba136d11f4f2ec53ae0" }
 # The graphene crates dep `vello_gpu = "0.3"` from crates.io; patch the whole
