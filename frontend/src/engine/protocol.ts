@@ -152,10 +152,10 @@ export class Engine {
             const p = this.pending.get(id);
             if (!p) return;
             this.pending.delete(id);
-            p.reject({
+            p.reject(new EngineError(p.kind, {
                 kind: 'engine_error',
                 message: e instanceof Error ? e.message : String(e),
-            });
+            }));
         };
         if (this.closed) {
             // The handle is freed — enqueue would throw 'null pointer passed
@@ -299,11 +299,10 @@ export class Engine {
     /// produce a result to resolve against.
     #rejectAllPending(e: unknown): void {
         if (this.pending.size === 0) return;
-        const err: EngineError = {
-            kind: 'engine_error',
-            message: e instanceof Error ? e.message : String(e),
-        };
-        for (const [, p] of this.pending) p.reject(err);
+        const message = e instanceof Error ? e.message : String(e);
+        for (const [, p] of this.pending) {
+            p.reject(new EngineError(p.kind, { kind: 'engine_error', message }));
+        }
         this.pending.clear();
     }
 
