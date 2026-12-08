@@ -9,7 +9,6 @@ use crate::gpu::compositor::Compositor;
 use crate::gpu::context::GpuContext;
 use crate::gpu::preview::PreviewBackdrop;
 use crate::gpu::readback::{self, ReadbackRequest, ReadbackScheduler};
-use crate::gpu::region_runs::RegionRuns;
 use crate::gpu::region_store::{EntryPixels, RegionScratch, Snapshot, UndoRegionEntry};
 use crate::gpu::view::{ViewParams, ViewTransform};
 use crate::layer::LayerId;
@@ -237,6 +236,19 @@ impl DarklyEngine {
             .unwrap_or_else(|| vec![0u8; (width * height * 4) as usize])
     }
 
+    /// Bring the root composite up to date with the document before reading
+    /// it, even when no surface present has run since the last mutation
+    /// (headless, tests, a backgrounded tab). A no-op when the compositor is
+    /// clean; returns whether it did any work.
+    pub(crate) fn refresh_composite(&mut self) -> bool {
+        self.compositor.render_offscreen(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &mut self.doc,
+            self.isolated_node,
+        )
+    }
+
     /// Kick off an async GPU readback for a thumbnail of any node by id,
     /// if one isn't already pending. Format is derived from the node's
     /// GPU texture; callers don't dispatch on layer-vs-filter.
@@ -394,11 +406,12 @@ impl DarklyEngine {
                 }
             }
             ReadbackContext::Copy {
-                node_id,
                 region,
-                is_cut,
+                extent,
+                selection,
+                rich,
             } => {
-                self.complete_copy(node_id, region, is_cut, pixels);
+                self.complete_copy(region, extent, selection, rich, pixels);
             }
             ReadbackContext::MagicWand {
                 was_active,
@@ -436,7 +449,7 @@ impl DarklyEngine {
                 // Resume deferred operations that were waiting for
                 // selection cpu_cache / pixel_bounds.
                 if let Some(pc) = self.pending_copy.take() {
-                    self.start_copy_readback(pc.layer_id, pc.is_cut);
+                    self.start_copy_readback(pc);
                 }
                 if self.selection_pixel_bounds().is_some() {
                     if let Some(pt) = self.pending_transform.take() {
@@ -960,12 +973,21 @@ impl DarklyEngine {
                 .doc
                 .node_pixel_bounds(node_id)
                 .filter(|b| *b != cur_extent);
+            // A restore is document-led too: the node grows to cover what the
+            // entry restores before anything is uploaded, so no upload can
+            // overhang its target whatever extent the node has reached since
+            // the entry was recorded (a rescale redone after later growth puts
+            // back the extent it recorded, smaller than the entry it restores).
+            let needed = entry.runs.bounds();
 
             match target_extent {
                 None => {
                     // Constant-extent restore (paint, transform, mask, and any
                     // rescale node whose size didn't change): capture the
                     // entry's rect and upload, in one encoder.
+                    if let Some(needed) = needed {
+                        self.grow_node_to_fit(node_id, needed);
+                    }
                     let frame = self
                         .compositor
                         .node_texture(node_id)
@@ -1017,6 +1039,9 @@ impl DarklyEngine {
                         target_extent,
                         None,
                     );
+                    if let Some(needed) = needed {
+                        self.grow_node_to_fit(node_id, needed);
+                    }
                     let new_frame = self
                         .compositor
                         .node_texture(node_id)
@@ -1068,9 +1093,9 @@ impl DarklyEngine {
             UndoDirection::Redo => self.undo_stack.complete_redo(action),
         }
         // Undo/redo mutate the document without passing through the
-        // `UndoStack::push` chokepoint, so the revision counter is bumped
-        // here: the single point covering both directions.
-        self.doc.revision += 1;
+        // `UndoStack::push` chokepoint, so the change is recorded here: the
+        // single point covering both directions.
+        self.doc.mark_changed();
         self.compositor.mark_dirty();
     }
 
@@ -1251,11 +1276,12 @@ fn restore_gpu_region(
     );
 }
 
-/// Commit `runs` of a snapshot's saved pixels into a fresh undo entry and
-/// submit the staging-buffer readback that flips it `Pending → Ready`.
-/// Returns the entry for the caller to wrap in whichever action they're
-/// pushing (raw `GpuRegionAction`, selection action, mask compound action,
-/// etc).
+/// Commit a snapshot's saved pixels into a fresh undo entry and submit the
+/// staging-buffer readback that flips it `Pending → Ready`. The entry covers
+/// exactly `snapshot.saved`, so what was saved and what is committed cannot
+/// disagree. Returns the entry for the caller to wrap in whichever action
+/// they're pushing (raw `GpuRegionAction`, selection action, mask compound
+/// action, etc).
 ///
 /// Free function (not a `&mut self` method) so callers can hold borrows of
 /// other engine fields while passing in `&self.region_scratch` and
@@ -1268,10 +1294,9 @@ pub(crate) fn commit_undo_region(
     label: &'static str,
     layer_id: LayerId,
     snapshot: &Snapshot,
-    runs: impl Into<RegionRuns>,
 ) -> UndoRegionEntry {
     commit_undo_entry(gpu, scheduler, label, |encoder| {
-        region_scratch.commit_region(encoder, &gpu.device, layer_id, snapshot, runs)
+        region_scratch.commit_region(encoder, &gpu.device, layer_id, snapshot, snapshot.saved)
     })
 }
 

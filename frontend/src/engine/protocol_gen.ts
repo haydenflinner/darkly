@@ -634,6 +634,8 @@ name: string,
  */
 modified: boolean, };
 
+export type MarkSavedReq = { revision: number, };
+
 export type MaskToSelectionReq = { id: number, };
 
 export type MergeDownReq = { source_id: number, };
@@ -1154,8 +1156,6 @@ export type SplineLayerReq = { id: number, };
 
 export type SplineSolveReq = { knots: Array<[number, number]>, closed: boolean, ends?: [[number, number], [number, number]], };
 
-export type StartSaveDocumentReq = { snapshot: boolean, };
-
 export type StrokeOp = { "op": "flood_fill", x: number, y: number, r: number, g: number, b: number, a: number, tolerance: number, } | { "op": "linear_gradient", x0: number, y0: number, x1: number, y1: number, r0: number, g0: number, b0: number, a0: number, r1: number, g1: number, b1: number, a1: number, } | { "op": "brush_stroke", x: number, y: number, pressure: number, x_tilt: number, y_tilt: number, rotation: number, tangential_pressure: number, time_ms: number, };
 
 export type StrokeToReq = { op: StrokeOp, };
@@ -1316,6 +1316,7 @@ export type RequestKind =
     | 'convert_layer_to_smart_object'
     | 'copy'
     | 'copy_layer_rich'
+    | 'copy_merged'
     | 'crop_to_selection'
     | 'cut'
     | 'discard_edit_session'
@@ -1354,6 +1355,7 @@ export type RequestKind =
     | 'library_list'
     | 'list_fonts'
     | 'mark_dirty'
+    | 'mark_saved'
     | 'mask_to_selection'
     | 'merge_down'
     | 'merge_layers'
@@ -1551,6 +1553,7 @@ export const REQUEST_KINDS: readonly RequestKind[] = [
     'convert_layer_to_smart_object',
     'copy',
     'copy_layer_rich',
+    'copy_merged',
     'crop_to_selection',
     'cut',
     'discard_edit_session',
@@ -1589,6 +1592,7 @@ export const REQUEST_KINDS: readonly RequestKind[] = [
     'library_list',
     'list_fonts',
     'mark_dirty',
+    'mark_saved',
     'mask_to_selection',
     'merge_down',
     'merge_layers',
@@ -1794,6 +1798,7 @@ export interface EngineApi {
     convertLayerToSmartObject(req: ConvertLayerToSmartObjectReq): Promise<number>;
     copy(req: CopyReq): Promise<ClipboardExport | null>;
     copyLayerRich(req: CopyLayerRichReq): void;
+    copyMerged(): void;
     cropToSelection(): void;
     cut(req: CutReq): Promise<ClipboardExport | null>;
     discardEditSession(): Promise<boolean>;
@@ -1832,6 +1837,7 @@ export interface EngineApi {
     libraryList(): Promise<LibrarySnapshot>;
     listFonts(): Promise<{ fonts: string[] }>;
     markDirty(): void;
+    markSaved(req: MarkSavedReq): Promise<void>;
     maskToSelection(req: MaskToSelectionReq): void;
     mergeDown(req: MergeDownReq): Promise<number>;
     mergeLayers(req: MergeLayersReq): Promise<number>;
@@ -1861,7 +1867,7 @@ export interface EngineApi {
     pollExportResult(): Promise<{ width: number, height: number, bytes: Uint8Array } | null>;
     pollPreview(req: PreviewReq): Promise<{ width: number, height: number, fps: number, frameCount: number, bytes: Uint8Array } | null>;
     pollRecordingFrame(): Promise<{ canvasWidth: number, canvasHeight: number, frame: { width: number, height: number, frameIndex: number } | null, bytes?: Uint8Array }>;
-    pollSaveResult(): Promise<{ manifestLen: number, compositeWidth: number, compositeHeight: number, compositeLen: number, blobs: { path: string, len: number }[], bytes: Uint8Array } | null>;
+    pollSaveResult(): Promise<{ manifestLen: number, compositeWidth: number, compositeHeight: number, compositeLen: number, blobs: { path: string, len: number }[], revision: number, bytes: Uint8Array } | null>;
     previewFilter(req: PreviewFilterReq): Promise<boolean>;
     redo(): void;
     refreshBrushCursorPreview(req: RefreshBrushCursorPreviewReq): Promise<BrushCursorPreviewInfoResp | null>;
@@ -1926,7 +1932,7 @@ export interface EngineApi {
     splineSolve(req: SplineSolveReq): Promise<{ cubics: [number, number][][], samples: [number, number][] } | null>;
     startExport(): void;
     startPreview(req: PreviewReq): void;
-    startSaveDocument(req: StartSaveDocumentReq): Promise<void>;
+    startSaveDocument(): Promise<void>;
     strokeEditBegin(): Promise<boolean>;
     strokeEditEnd(): void;
     strokeTo(req: StrokeToReq): void;
@@ -2031,6 +2037,7 @@ export function makeApi(t: Transport): EngineApi {
         convertLayerToSmartObject: (req) => t.request('convert_layer_to_smart_object', req),
         copy: (req) => t.request('copy', req),
         copyLayerRich: (req) => t.postFF('copy_layer_rich', req),
+        copyMerged: () => t.postFF('copy_merged'),
         cropToSelection: () => t.postFF('crop_to_selection'),
         cut: (req) => t.request('cut', req),
         discardEditSession: () => t.request('discard_edit_session'),
@@ -2069,6 +2076,7 @@ export function makeApi(t: Transport): EngineApi {
         libraryList: () => t.request('library_list'),
         listFonts: () => t.request('list_fonts'),
         markDirty: () => t.postFF('mark_dirty'),
+        markSaved: (req) => t.request('mark_saved', req),
         maskToSelection: (req) => t.postFF('mask_to_selection', req),
         mergeDown: (req) => t.request('merge_down', req),
         mergeLayers: (req) => t.request('merge_layers', req),
@@ -2163,7 +2171,7 @@ export function makeApi(t: Transport): EngineApi {
         splineSolve: (req) => t.request('spline_solve', req),
         startExport: () => t.postFF('start_export'),
         startPreview: (req) => t.postFF('start_preview', req),
-        startSaveDocument: (req) => t.request('start_save_document', req),
+        startSaveDocument: () => t.request('start_save_document'),
         strokeEditBegin: () => t.request('stroke_edit_begin'),
         strokeEditEnd: () => t.postFF('stroke_edit_end'),
         strokeTo: (req) => t.postFF('stroke_to', req),

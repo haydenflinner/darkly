@@ -40,7 +40,7 @@ pub use load::LoadDocument;
 pub use pending_edit::EditSessionKind;
 pub use process_recording::{ProcessRecorder, RecordedFrame};
 pub use rendering::{PickSource, DEFAULT_THUMB_SIZE};
-pub use save::{SaveError, SaveJob, SavePurpose, SaveReadbackKind};
+pub use save::{SaveError, SaveJob, SaveReadbackKind};
 pub use types::{
     ClipboardExport, EngineState, LayerInfo, LayerTree, ModifierInfo, ParamInfo, StrokeOp,
 };
@@ -115,10 +115,12 @@ pub(crate) struct FilterPreview {
     pub mask: Option<wgpu::Texture>,
 }
 
-/// Deferred copy/cut: waiting for selection CPU cache to be populated.
-pub(crate) struct PendingCopy {
-    pub layer_id: LayerId,
-    pub is_cut: bool,
+/// One copy, cut or rich copy: what it reads, and the layer metadata its
+/// clip is promoted to a `LayerClipboard` with, if any. Travels with the copy
+/// from request to completion, deferred or not.
+pub(crate) struct CopyRequest {
+    pub source: clipboard::CopySource,
+    pub rich: Option<RichCopyMetadata>,
 }
 
 /// Layer metadata snapshot captured at `copy_layer_rich` time. Combined with
@@ -179,10 +181,17 @@ pub(crate) enum ReadbackContext {
         snapshot: Option<crate::gpu::region_store::Snapshot>,
     },
     ColorPick,
+    /// Readback of the part of a copy's source it reads; the completion
+    /// handler projects it into the clip over the plane rect `region`.
     Copy {
-        node_id: LayerId,
-        region: [u32; 4],
-        is_cut: bool,
+        region: crate::coord::CanvasRect,
+        /// The texels read, as `FloodFill::extent`.
+        extent: crate::gpu::layer_readback::LayerReadbackExtent,
+        /// The selection over `region` at copy time, scaling the clip's
+        /// coverage.
+        selection: Option<Vec<u8>>,
+        /// The request's layer metadata, as `CopyRequest::rich`.
+        rich: Option<RichCopyMetadata>,
     },
     MagicWand {
         was_active: bool,
@@ -737,12 +746,11 @@ pub struct DarklyEngine {
     /// rewind path against it byte for byte.
     #[cfg(any(test, feature = "testing"))]
     pub(crate) test_full_rerender: bool,
-    /// Overrides the distance a rendered stroke vertex may drift before it
-    /// is re-rendered, for strokes begun after it is set. Zero re-renders
-    /// every vertex that moved at all, which makes a stabilized stroke's
+    /// Re-render every rendered stroke vertex that changed at all, for
+    /// strokes begun after it is set, which makes a stabilized stroke's
     /// incremental rewinds comparable byte for byte with a full re-render.
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) test_divergence_epsilon: Option<f32>,
+    pub(crate) test_exact_divergence: bool,
     /// Pending layer/selection flip waiting for the selection CPU cache.
     pub(crate) pending_flip: Option<PendingFlip>,
     /// Pending destructive filter waiting for the selection CPU cache.
@@ -750,16 +758,12 @@ pub struct DarklyEngine {
     /// Active live destructive-filter preview (the non-dimming modal), if any.
     pub(crate) filter_preview: Option<FilterPreview>,
     /// Pending copy/cut waiting for selection CPU cache.
-    pub(crate) pending_copy: Option<PendingCopy>,
+    pub(crate) pending_copy: Option<CopyRequest>,
 
     // --- Async readback ---
     pub(crate) readbacks: ReadbackScheduler<ReadbackContext>,
     /// Completed copy result: picked up by the frontend on the next poll.
     pub(crate) pending_copy_result: Option<ClipboardExport>,
-    /// Metadata snapshot captured at `copy_layer_rich` time. When the async
-    /// pixel readback completes, this snapshot is combined with the pixels
-    /// to build a `LayerClipboard` and stash it in `pending_layer_clip`.
-    pub(crate) pending_rich_metadata: Option<RichCopyMetadata>,
     /// Completed rich-copy result, ready for the frontend to drain. Holds
     /// the JSON-serialised `LayerClipboard` for transmission via the
     /// system clipboard's `web application/x-darkly-layer` custom MIME.
@@ -781,7 +785,7 @@ pub struct DarklyEngine {
     /// textures — the saved blobs would silently drop the pending edit.
     /// `drain_readbacks` promotes this to a real job once the last
     /// mutating readback lands, so the copies capture settled textures.
-    pub(crate) deferred_save_purpose: Option<SavePurpose>,
+    pub(crate) deferred_save: bool,
     pub(crate) thumbnail_cache: ThumbnailCache,
     /// Monotonic counter bumped each time a thumbnail readback lands in
     /// the cache. Mirrored to a Svelte-reactive epoch in the frontend so
@@ -971,12 +975,11 @@ impl DarklyEngine {
             pending_copy: None,
             readbacks: ReadbackScheduler::new(),
             pending_copy_result: None,
-            pending_rich_metadata: None,
             pending_layer_clip: None,
             last_picked_color: [0, 0, 0, 0],
             pending_export_result: None,
             active_save_job: None,
-            deferred_save_purpose: None,
+            deferred_save: false,
             thumbnail_cache: ThumbnailCache::new(),
             thumbnail_version: 0,
             thumbnails_queued: std::collections::HashMap::new(),
@@ -987,7 +990,7 @@ impl DarklyEngine {
             #[cfg(any(test, feature = "testing"))]
             test_full_rerender: false,
             #[cfg(any(test, feature = "testing"))]
-            test_divergence_epsilon: None,
+            test_exact_divergence: false,
             last_brush_perf: BrushPerfCounters::default(),
             last_frame_phases: FrameRenderPhases::default(),
             recorder: ProcessRecorder::new(),
@@ -1368,12 +1371,7 @@ impl DarklyEngine {
     /// assert that a steady frame stays quiescent.
     #[cfg(any(test, feature = "testing"))]
     pub fn test_render_offscreen(&mut self) -> bool {
-        self.compositor.render_offscreen(
-            &self.gpu.device,
-            &self.gpu.queue,
-            &mut self.doc,
-            self.isolated_node,
-        )
+        self.refresh_composite()
     }
 
     /// Blocking readback of the root composited canvas. For test assertions
@@ -1382,12 +1380,7 @@ impl DarklyEngine {
     /// compositor (no surface to present to).
     #[cfg(any(test, feature = "testing"))]
     pub fn test_readback_canvas(&mut self) -> Vec<u8> {
-        self.compositor.render_offscreen(
-            &self.gpu.device,
-            &self.gpu.queue,
-            &mut self.doc,
-            self.isolated_node,
-        );
+        self.refresh_composite();
         let texture = self.compositor.composited_texture();
         let w = self.compositor.canvas_width();
         let h = self.compositor.canvas_height();
@@ -1601,11 +1594,11 @@ impl DarklyEngine {
         self.test_full_rerender = on;
     }
 
-    /// Override the stroke divergence epsilon in canvas px (see the
-    /// `test_divergence_epsilon` field). Test-only.
+    /// Re-render every stroke vertex that changed at all (see the
+    /// `test_exact_divergence` field). Test-only.
     #[cfg(any(test, feature = "testing"))]
-    pub fn test_set_divergence_epsilon(&mut self, epsilon: f32) {
-        self.test_divergence_epsilon = Some(epsilon);
+    pub fn test_set_exact_divergence(&mut self) {
+        self.test_exact_divergence = true;
     }
 
     /// Count of mid-stroke full-re-render fallbacks observed during the
@@ -1621,6 +1614,12 @@ impl DarklyEngine {
     /// An unstabilized stroke never diverges, so it must read zero.
     pub fn test_stroke_rewinds(&self) -> u32 {
         self.brush_rewinds
+    }
+
+    /// Checkpoint saves during the most recent stroke that copied a slot's
+    /// whole layer-sized frame.
+    pub fn test_stroke_checkpoint_full_copies(&self) -> u32 {
+        self.brush_perf.checkpoint_full_copies
     }
 
     /// Total dabs placed during the most recent stroke. `brush_perf` is

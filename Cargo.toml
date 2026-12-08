@@ -123,7 +123,7 @@ console_log = "1"
 # Pin the public fork by git rather than a sibling path so this crate resolves
 # outside the dsa checkout; dsa's host patch names the same source and rev.
 [patch.crates-io]
-kurbo = { git = "https://github.com/haydenflinner/kurbo.git", rev = "d27aa9f9d28edb4902b81ba136d11f4f2ec53ae0" }
+kurbo = { git = "https://github.com/haydenflinner/kurbo.git", rev = "2c2e7837f7ed99514feb34d08068201d9280c66e" }
 # The graphene crates dep `vello_gpu = "0.3"` from crates.io; patch the whole
 # family onto the same fork rev darkly deps directly, or two `vello_gpu`
 # sources compile and `Scene`/`Resources` don't unify. `vello_common` and

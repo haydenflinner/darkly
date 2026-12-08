@@ -322,11 +322,19 @@ impl DarklyEngine {
             self.prediction_horizon_ms(),
             conditions.canvas_per_css_px,
         );
+        let settle_ms = crate::config::get_f64("input.pressureSettleTime") as f32;
+        let settle = (settle_ms > 0.0)
+            .then(|| crate::brush::pressure_settle::PressureSettle::new(settle_ms / 1000.0));
         // What counts as a move is measured on screen too.
-        let divergence_epsilon =
-            crate::brush::stroke_engine::DIVERGENCE_EPSILON * conditions.canvas_per_css_px;
+        let divergence = crate::brush::stroke_engine::DivergenceTolerance::at_scale(
+            conditions.canvas_per_css_px,
+        );
         #[cfg(any(test, feature = "testing"))]
-        let divergence_epsilon = self.test_divergence_epsilon.unwrap_or(divergence_epsilon);
+        let divergence = if self.test_exact_divergence {
+            crate::brush::stroke_engine::DivergenceTolerance::EXACT
+        } else {
+            divergence
+        };
 
         // The colour selector's jitter is a pure function of the stroke
         // seed, so a pinned seed replays the same colour. With a colour map
@@ -339,7 +347,8 @@ impl DarklyEngine {
             self.active_spacing_config(),
             self.active_base_size(),
             stabilizer,
-            divergence_epsilon,
+            settle,
+            divergence,
             self.clone_source_anchor.map(|p| [p.x as f32, p.y as f32]),
             conditions.seed,
             self.active_stamp_angle_rate(),
@@ -455,24 +464,10 @@ impl DarklyEngine {
         if sample_merged || samples_merged_live {
             // Both merged captures freeze the root composite, so make sure
             // it is fresh (a no-op when clean). One render serves both.
-            self.compositor.render_offscreen(
-                &self.gpu.device,
-                &self.gpu.queue,
-                &mut self.doc,
-                self.isolated_node,
-            );
+            self.refresh_composite();
         }
         let canvas_rect = self.doc.canvas_rect();
-        // The composite cache is straight-alpha Rgba8Unorm with content
-        // at the top-left, exactly canvas-window-sized.
-        let composite = || {
-            GpuPaintTarget::from_canvas_texture(
-                self.compositor.composited_texture(),
-                self.compositor.composited_view(),
-                wgpu::TextureFormat::Rgba8Unorm,
-                canvas_rect,
-            )
-        };
+        let composite = || self.compositor.composite_target(canvas_rect);
         let source = if sample_merged {
             Some(composite())
         } else if samples_source {
